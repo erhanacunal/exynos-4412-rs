@@ -822,6 +822,37 @@ impl Fimd {
     }
 
     /// Turns on the frame interrupt, at the start of each vsync, and lets it through the
+    /// combiner to the GIC as [`soc::FIMD_IRQ`], for an application that handles it itself:
+    /// it routes and enables that interrupt in the GIC, and its handler calls
+    /// [`take_frame_interrupt`](Self::take_frame_interrupt). [`start`](Self::start) must have
+    /// run. Not together with [`wait_vsync`](Self::wait_vsync) or
+    /// [`wait_shown`](Self::wait_shown), which take the interrupt themselves.
+    pub fn enable_frame_interrupt(&self) {
+        let regs = self.regs();
+        let wanted = VIDINTCON0_FRAMESEL0_VSYNC | VIDINTCON0_INT_FRAME | VIDINTCON0_INT_ENABLE;
+        let now = regs.vidintcon0.get();
+        if now & (VIDINTCON0_FRAMESEL0_MASK | VIDINTCON0_FRAMESEL1_MASK | wanted) != wanted {
+            regs.vidintcon0.set((now & !(VIDINTCON0_FRAMESEL0_MASK | VIDINTCON0_FRAMESEL1_MASK)) | wanted);
+        }
+        let group = soc::FIMD_COMBINER_GROUP;
+        let enable = (soc::COMBINER_BASE + group / 4 * 0x10 + COMBINER_ENABLE_SET) as *mut u32;
+        // SAFETY: the combiner's enable-set register of the FIMD's group, device memory that
+        // stays mapped; writing 1 enables that source only, the others are untouched.
+        unsafe { ptr::write_volatile(enable, 1 << ((group % 4) * 8 + COMBINER_VSYNC_SOURCE)) };
+    }
+
+    /// Whether a frame interrupt is pending, cleared: for the handler of [`soc::FIMD_IRQ`]
+    /// after [`enable_frame_interrupt`](Self::enable_frame_interrupt).
+    pub fn take_frame_interrupt(&self) -> bool {
+        let regs = self.regs();
+        let pending = regs.vidintcon1.get() & VIDINTCON1_INT_FRAME != 0;
+        if pending {
+            regs.vidintcon1.set(VIDINTCON1_INT_FRAME);
+        }
+        pending
+    }
+
+    /// Turns on the frame interrupt, at the start of each vsync, and lets it through the
     /// combiner, if the MCT runs to time the wait out. Returns the wait's deadline then.
     fn frame_interrupt(&self) -> Option<u64> {
         let mct = Mct::new();
