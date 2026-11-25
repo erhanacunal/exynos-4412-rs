@@ -669,10 +669,45 @@ pub enum TileEnd {
 /// the words written. `stream` must hold 4 words for each of this PP's tiles, 2 for
 /// [`TileEnd::Bare`], and 4 more.
 pub fn clear_stream(stream: &mut [u32], width: usize, height: usize, pp: usize, pp_count: usize, end: TileEnd) -> usize {
+    tile_stream(stream, width, height, pp, pp_count, end, |_| true)
+}
+
+/// As [`clear_stream`], of the tiles `keep` says (by a tile's index, row after row) only:
+/// the others are not rendered, and what the target holds there stays. The kept tiles are
+/// dealt to the PPs in turn: keep at least `pp_count`, so that each PP has one (a stream
+/// that is only its end is untried). No division: the A9 has none.
+pub fn tile_stream(
+    stream: &mut [u32],
+    width: usize,
+    height: usize,
+    pp: usize,
+    pp_count: usize,
+    end: TileEnd,
+    keep: impl Fn(usize) -> bool,
+) -> usize {
     let (tiles_x, tiles_y) = (width.div_ceil(TILE), height.div_ceil(TILE));
     let mut at = 0;
-    for tile in (pp..tiles_x * tiles_y).step_by(pp_count) {
-        let (x, y) = ((tile % tiles_x) as u32, (tile / tiles_x) as u32);
+    // whose turn the next kept tile is, and where the tile is
+    let mut turn = 0;
+    let (mut x, mut y) = (0u32, 0u32);
+    for tile in 0..tiles_x * tiles_y {
+        let (tx, ty) = (x, y);
+        x += 1;
+        if x as usize == tiles_x {
+            (x, y) = (0, y + 1);
+        }
+        if !keep(tile) {
+            continue;
+        }
+        let mine = turn == pp;
+        turn += 1;
+        if turn == pp_count {
+            turn = 0;
+        }
+        if !mine {
+            continue;
+        }
+        let (x, y) = (tx, ty);
         stream[at] = 0;
         stream[at + 1] = 0xB800_0000 | x | (y << 8);
         at += 2;

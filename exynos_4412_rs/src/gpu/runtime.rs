@@ -718,16 +718,6 @@ impl Gpu {
         self.frame_unclean[set] = !self.frame_nc;
         self.serial = self.serial.wrapping_add(1).max(1);
         let (across, down) = area.tiles();
-        if error.is_none() && self.streams_for[set] != Some((area.width, area.height)) {
-            let plb = self.fixed.sets[set].plb.as_ptr() as u32;
-            let blocking = mali::Blocking::of(across as u32, down as u32);
-            // Only the words written: the streams are sized for the largest frame.
-            for (pp, stream) in self.fixed.sets[set].streams.iter_mut().enumerate() {
-                let words = mali::clear_stream(&mut stream.0, area.width, area.height, pp, mali::PP_COUNT, TileEnd::Shared(plb, blocking));
-                mmu::clean_dcache_range(stream.0.as_ptr() as usize, words * 4);
-            }
-            self.streams_for[set] = Some((area.width, area.height));
-        }
         let mut plbu_words = 0;
         if error.is_none() {
             let mut plbu = Commands::new(&mut self.fixed.plbu_list.0);
@@ -736,7 +726,7 @@ impl Gpu {
             plbu_words = plbu.bytes() as usize / 4;
         }
         let serial = self.serial;
-        Frame { gpu: self, serial, area, clear, vs_words: 0, plbu_words, draws: 0, error }
+        Frame { gpu: self, serial, area, clear, vs_words: 0, plbu_words, draws: 0, part: false, error }
     }
 }
 
@@ -837,6 +827,8 @@ pub struct Frame<'g> {
     vs_words: usize,
     plbu_words: usize,
     draws: usize,
+    /// [`only`](Self::only) wrote the PPs' streams
+    part: bool,
     error: Option<Error>,
 }
 
@@ -947,6 +939,25 @@ impl<'g> Frame<'g> {
         Ok(Place { gp_uniforms, floats, pp_uniforms, pp_array, gp_output, positions, varying_info, texture_list, render_state })
     }
 
+    /// Renders only the tiles `keep` says (a tile's index in the frame's area, row after
+    /// row; a tile is [`mali::TILE`] pixels square): the rest of the area stays as the
+    /// target has it. For a frame that differs from what the target holds in a few places.
+    /// Keep at least [`mali::PP_COUNT`] tiles, so that each PP has one.
+    pub fn only(&mut self, keep: impl Fn(usize) -> bool) {
+        let set = self.gpu.set;
+        let (across, down) = self.area.tiles();
+        let plb = self.gpu.fixed.sets[set].plb.as_ptr() as u32;
+        let blocking = mali::Blocking::of(across as u32, down as u32);
+        for (pp, stream) in self.gpu.fixed.sets[set].streams.iter_mut().enumerate() {
+            let end = TileEnd::Shared(plb, blocking);
+            let words = mali::tile_stream(&mut stream.0, self.area.width, self.area.height, pp, mali::PP_COUNT, end, &keep);
+            mmu::clean_dcache_range(stream.0.as_ptr() as usize, words * 4);
+        }
+        // not a whole frame's: written again for the next
+        self.gpu.streams_for[set] = None;
+        self.part = true;
+    }
+
     /// Runs the frame: the GP over every draw, then the four PPs, which write the area of the
     /// screen. A frame of no draws shows nothing and leaves the area as it was.
     pub fn show(self) -> Result<Times, Error> {
@@ -977,6 +988,19 @@ impl<'g> Frame<'g> {
         let mct = gpu.mct;
         let set = gpu.set;
         let called = mct.count();
+        let (across, down) = self.area.tiles();
+        if !self.part && gpu.streams_for[set] != Some((self.area.width, self.area.height)) {
+            // every tile, to the PPs in turn
+            let plb = gpu.fixed.sets[set].plb.as_ptr() as u32;
+            let blocking = mali::Blocking::of(across as u32, down as u32);
+            // Only the words written: the streams are sized for the largest frame.
+            for (pp, stream) in gpu.fixed.sets[set].streams.iter_mut().enumerate() {
+                let end = TileEnd::Shared(plb, blocking);
+                let words = mali::clear_stream(&mut stream.0, self.area.width, self.area.height, pp, mali::PP_COUNT, end);
+                mmu::clean_dcache_range(stream.0.as_ptr() as usize, words * 4);
+            }
+            gpu.streams_for[set] = Some((self.area.width, self.area.height));
+        }
         if wait {
             // Nothing else running: the times are this frame's alone.
             gpu.land()?;

@@ -1618,6 +1618,11 @@ the PPs have the frame, the next is made and goes through the GP while they draw
 `gpu.finish()` waits for the last. Frames take two sets of memory in turn (frame arena,
 polygon list blocks, PP streams), so the one with the PPs keeps its own.
 
+A frame that differs from what the target holds in a few places need not render the rest:
+`frame.only(|tile| ...)` gives the PPs only the tiles it says (16 x 16 pixels, counted row
+after row in the frame's area; at least one for each PP), and the others stay as they are.
+The GP still takes every draw of the frame: leave out the triangles that reach no kept tile.
+
 - `Gpu::start` needs the MMU on. It powers the GPU at 160 MHz, turns the screen on uncached,
   maps DRAM up to the end of the pool and the screen for the GPU's MMUs, and resets the GP and
   PPs. It runs once: the pool is one static, `AlreadyStarted` the second time.
