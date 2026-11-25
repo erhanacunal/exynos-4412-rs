@@ -1613,6 +1613,11 @@ loop {
 }
 ```
 
+A screen drawn as several frames (strips) need not wait for each: `frame.start()` returns once
+the PPs have the frame, the next is made and goes through the GP while they draw, and
+`gpu.finish()` waits for the last. Frames take two sets of memory in turn (frame arena,
+polygon list blocks, PP streams), so the one with the PPs keeps its own.
+
 - `Gpu::start` needs the MMU on. It powers the GPU at 160 MHz, turns the screen on uncached,
   maps DRAM up to the end of the pool and the screen for the GPU's MMUs, and resets the GP and
   PPs. It runs once: the pool is one static, `AlreadyStarted` the second time.

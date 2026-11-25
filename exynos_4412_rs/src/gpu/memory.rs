@@ -24,6 +24,9 @@ pub const MAP_TABLES: usize = 256;
 pub const LASTING_BYTES: usize = 8 << 20;
 /// Bytes for a frame's own: each draw's uniforms, render state and the GP's output.
 pub const FRAME_BYTES: usize = 4 << 20;
+/// How many frames have memory of their own: one may be with the PPs while the next is made
+/// and goes through the GP ([`Frame::start`](super::Frame::start)).
+pub(crate) const SETS: usize = 2;
 
 const BLOCK_WORDS: usize = mali::PLB_BLOCK / 4;
 const HEAP_WORDS: usize = 256 * 1024;
@@ -45,14 +48,32 @@ pub(crate) struct Lines<T>(pub T);
 #[repr(C, align(4096))]
 pub(crate) struct Page<T>(pub T);
 
-/// What every frame shares.
+/// What a frame's GP writes and its PPs read, and the PPs' streams, which point into it.
+#[derive(Clone, Copy)]
 #[repr(C, align(4096))]
-pub(crate) struct Fixed {
+pub(crate) struct Set {
     /// The polygon list blocks, one a tile, row after row of the frame's tiles.
     pub plb: [u32; MAX_TILES * BLOCK_WORDS],
     pub heap: [u32; HEAP_WORDS],
     pub streams: [Lines<[u32; STREAM_WORDS]>; mali::PP_COUNT],
     pub block_addresses: Lines<[u32; MAX_TILES]>,
+}
+
+impl Set {
+    const fn new() -> Self {
+        Self {
+            plb: [0; MAX_TILES * BLOCK_WORDS],
+            heap: [0; HEAP_WORDS],
+            streams: [Lines([0; STREAM_WORDS]); mali::PP_COUNT],
+            block_addresses: Lines([0; MAX_TILES]),
+        }
+    }
+}
+
+/// What every frame shares, and the frames' sets.
+#[repr(C, align(4096))]
+pub(crate) struct Fixed {
+    pub sets: [Set; SETS],
     /// The frame's own render state, for tiles without polygons: zeros.
     pub frame_state: Lines<[u32; 16]>,
     pub vs_list: Lines<[u32; MAX_DRAWS * VS_DRAW_WORDS]>,
@@ -62,7 +83,8 @@ pub(crate) struct Fixed {
 pub(crate) struct Pool {
     pub fixed: Fixed,
     pub lasting: Page<[u8; LASTING_BYTES]>,
-    pub frame: Page<[u8; FRAME_BYTES]>,
+    /// A frame arena for each set, one after the other.
+    pub frame: Page<[u8; SETS * FRAME_BYTES]>,
     pub tables: mali::IdentityMap<MAP_TABLES>,
 }
 
@@ -73,16 +95,13 @@ unsafe impl Sync for Store {}
 
 static STORE: Store = Store(UnsafeCell::new(Pool {
     fixed: Fixed {
-        plb: [0; MAX_TILES * BLOCK_WORDS],
-        heap: [0; HEAP_WORDS],
-        streams: [Lines([0; STREAM_WORDS]); mali::PP_COUNT],
-        block_addresses: Lines([0; MAX_TILES]),
+        sets: [Set::new(), Set::new()],
         frame_state: Lines([0; 16]),
         vs_list: Lines([0; MAX_DRAWS * VS_DRAW_WORDS]),
         plbu_list: Lines([0; PLBU_HEAD_WORDS + MAX_DRAWS * PLBU_DRAW_WORDS]),
     },
     lasting: Page([0; LASTING_BYTES]),
-    frame: Page([0; FRAME_BYTES]),
+    frame: Page([0; SETS * FRAME_BYTES]),
     tables: mali::IdentityMap::new(),
 }));
 
@@ -97,7 +116,7 @@ pub(crate) fn take() -> Result<&'static mut Pool, Error> {
     Ok(unsafe { &mut *STORE.0.get() })
 }
 
-/// The frame arena's range and the offset from it to its uncached alias, 0 = written through
+/// The frame arenas' range and the offset from it to its uncached alias, 0 = written through
 /// the cache ([`Gpu::set_frame_uncached`](super::Gpu::set_frame_uncached)).
 static FRAME_START: AtomicUsize = AtomicUsize::new(0);
 static FRAME_END: AtomicUsize = AtomicUsize::new(0);

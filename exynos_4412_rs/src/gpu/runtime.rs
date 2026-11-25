@@ -309,12 +309,19 @@ pub struct Gpu {
     target: Target,
     fixed: &'static mut Fixed,
     lasting: Arena,
-    frame: Arena,
-    /// The frame arena holds CPU writes no `show` cleaned (a frame dropped unshown): cleaned
+    /// A frame arena for each set (`Fixed::sets`).
+    frames: [Arena; memory::SETS],
+    /// The set of the frame being made, or of the last made: frames take them in turn, so
+    /// the one before, whose PPs may still run ([`Frame::start`]), keeps its own.
+    set: usize,
+    /// The PPs are running a frame, started at this count: [`land`](Self::land) waits for
+    /// them.
+    flying: Option<u64>,
+    /// A frame arena holds CPU writes no `show` cleaned (a frame dropped unshown): cleaned
     /// before the next frame reuses the memory, where the GP may then write.
-    frame_unclean: bool,
-    /// The area the PPs' streams are for.
-    streams_for: Option<(usize, usize)>,
+    frame_unclean: [bool; memory::SETS],
+    /// The area each set's PP streams are for.
+    streams_for: [Option<(usize, usize)>; memory::SETS],
     vsync: bool,
     /// The MMUs' page tables, for [`map`](Self::map).
     tables: &'static mut mali::IdentityMap<{ memory::MAP_TABLES }>,
@@ -404,6 +411,7 @@ impl Gpu {
     /// pool stays (meshes, textures, MMU tables, mapped ranges); its registers are lost until
     /// [`power_up`](Self::power_up). Call it between frames, with none in flight.
     pub fn power_down(&mut self) -> Result<(), Error> {
+        self.finish()?;
         crate::drivers::cmu::Cmu::new().close_g3d_gate();
         crate::drivers::pd::Domain::G3d
             .power_off(self.mct)
@@ -440,7 +448,8 @@ impl Gpu {
         if self.mapped_count == MAX_MAPPED {
             return Err(Error::TooManyRanges);
         }
-        // The GPU reads the tables only while a frame runs, and none runs during `&mut self`.
+        // The GPU reads the tables only while a frame runs.
+        self.finish()?;
         self.tables.map(start, len).map_err(|_| Error::PageTables)?;
         // The MMUs may have cached the directory's or a table's old entries.
         self.mali.zap_mmu(None);
@@ -480,7 +489,11 @@ impl Gpu {
         if on == self.frame_nc {
             return true;
         }
-        let (start, size) = self.frame.range();
+        // No frame's memory in use meanwhile.
+        let _ = self.finish();
+        // The arenas lie one after the other.
+        let (start, each) = self.frames[0].range();
+        let size = each * memory::SETS;
         let offset = match mmu::uncached(start) {
             Some(alias) if on && mmu::is_enabled() => alias - start,
             _ if on => return false,
@@ -491,7 +504,7 @@ impl Gpu {
         mmu::discard_dcache_range(start, size);
         memory::set_frame_alias(start, size, offset);
         self.frame_nc = on;
-        self.frame_unclean = false;
+        self.frame_unclean = [false; memory::SETS];
         true
     }
 
@@ -515,6 +528,8 @@ impl Gpu {
         if !target.is_good() || !self.is_mapped(target.address, target.bytes()) {
             return Err(Error::BadTarget);
         }
+        // A frame the PPs still run goes into the target it was started for.
+        self.finish()?;
         self.target = target;
         Ok(())
     }
@@ -548,13 +563,16 @@ impl Gpu {
 
         let fixed = &mut pool.fixed;
         let tables = &mut pool.tables;
-        let plb = fixed.plb.as_ptr() as u32;
-        for (tile, slot) in fixed.block_addresses.0.iter_mut().enumerate() {
-            *slot = plb + (tile * mali::PLB_BLOCK) as u32;
+        for set in fixed.sets.iter_mut() {
+            let plb = set.plb.as_ptr() as u32;
+            for (tile, slot) in set.block_addresses.0.iter_mut().enumerate() {
+                *slot = plb + (tile * mali::PLB_BLOCK) as u32;
+            }
         }
         mmu::clean_dcache_range(fixed as *const Fixed as usize, size_of::<Fixed>());
         let lasting = Arena::new(&mut pool.lasting.0);
-        let frame = Arena::new(&mut pool.frame.0);
+        let (first, second) = pool.frame.0.split_at_mut(memory::FRAME_BYTES);
+        let frames = [Arena::new(first), Arena::new(second)];
         Ok(Self {
             mali,
             mct,
@@ -563,9 +581,11 @@ impl Gpu {
             target,
             fixed,
             lasting,
-            frame,
-            frame_unclean: false,
-            streams_for: None,
+            frames,
+            set: 0,
+            flying: None,
+            frame_unclean: [false; memory::SETS],
+            streams_for: [None; memory::SETS],
             vsync: true,
             tables,
             mapped: [(0, 0); MAX_MAPPED],
@@ -687,29 +707,32 @@ impl Gpu {
                 error = Some(Error::Vsync);
             }
         }
-        if self.frame_unclean {
-            let (start, length) = self.frame.used();
+        // The other set than the last frame's, which its PPs may still read.
+        self.set = (self.set + 1) % memory::SETS;
+        let set = self.set;
+        if self.frame_unclean[set] {
+            let (start, length) = self.frames[set].used();
             mmu::clean_dcache_range(start, length);
         }
-        self.frame.reset();
-        self.frame_unclean = !self.frame_nc;
+        self.frames[set].reset();
+        self.frame_unclean[set] = !self.frame_nc;
         self.serial = self.serial.wrapping_add(1).max(1);
         let (across, down) = area.tiles();
-        if error.is_none() && self.streams_for != Some((area.width, area.height)) {
-            let plb = self.fixed.plb.as_ptr() as u32;
+        if error.is_none() && self.streams_for[set] != Some((area.width, area.height)) {
+            let plb = self.fixed.sets[set].plb.as_ptr() as u32;
             let blocking = mali::Blocking::of(across as u32, down as u32);
             // Only the words written: the streams are sized for the largest frame.
-            for (pp, stream) in self.fixed.streams.iter_mut().enumerate() {
+            for (pp, stream) in self.fixed.sets[set].streams.iter_mut().enumerate() {
                 let words = mali::clear_stream(&mut stream.0, area.width, area.height, pp, mali::PP_COUNT, TileEnd::Shared(plb, blocking));
                 mmu::clean_dcache_range(stream.0.as_ptr() as usize, words * 4);
             }
-            self.streams_for = Some((area.width, area.height));
+            self.streams_for[set] = Some((area.width, area.height));
         }
         let mut plbu_words = 0;
         if error.is_none() {
             let mut plbu = Commands::new(&mut self.fixed.plbu_list.0);
             let blocking = mali::Blocking::of(across as u32, down as u32);
-            plbu.plbu_head_shared(across as u32, down as u32, blocking, self.fixed.block_addresses.0.as_ptr() as u32);
+            plbu.plbu_head_shared(across as u32, down as u32, blocking, self.fixed.sets[set].block_addresses.0.as_ptr() as u32);
             plbu_words = plbu.bytes() as usize / 4;
         }
         let serial = self.serial;
@@ -833,7 +856,7 @@ impl<'g> Frame<'g> {
     /// frame only.
     pub fn mesh(&mut self, shaders: &Shaders) -> MeshBuilder<'_> {
         let loaded = Some((shaders.vertex_shader, shaders.fragment_shader));
-        MeshBuilder::new(&mut self.gpu.frame, shaders.program, loaded, self.serial)
+        MeshBuilder::new(&mut self.gpu.frames[self.gpu.set], shaders.program, loaded, self.serial)
     }
 
     /// A texture of `width` x `height` texels of `format` where they are, at `texels`, lines
@@ -869,7 +892,7 @@ impl<'g> Frame<'g> {
         {
             return Err(Error::BadTexels);
         }
-        let descriptor = self.gpu.frame.alloc(mali::TEXTURE_DESCRIPTOR_BYTES, 64)?;
+        let descriptor = self.gpu.frames[self.gpu.set].alloc(mali::TEXTURE_DESCRIPTOR_BYTES, 64)?;
         let words = mali::texture(texels as u32, width as u32, height as u32, stride as u32, format, filter);
         // SAFETY: just allocated, the descriptor's 16 words; cleaned with the frame's memory.
         unsafe { memory::words(descriptor, 16) }.copy_from_slice(&words);
@@ -893,7 +916,7 @@ impl<'g> Frame<'g> {
             return Err(Error::TooManyDraws);
         }
         let program = mesh.program;
-        let arena = &mut self.gpu.frame;
+        let arena = &mut self.gpu.frames[self.gpu.set];
         let floats = (program.vertex_uniform_floats + 8 + program.vertex_constants.len()).next_multiple_of(4);
         let gp_uniforms = arena.alloc(floats * 4, 64)?;
         // SAFETY: just allocated, `floats` floats.
@@ -927,30 +950,53 @@ impl<'g> Frame<'g> {
     /// Runs the frame: the GP over every draw, then the four PPs, which write the area of the
     /// screen. A frame of no draws shows nothing and leaves the area as it was.
     pub fn show(self) -> Result<Times, Error> {
+        self.run(true)
+    }
+
+    /// As [`show`](Self::show), but returns once the PPs have the frame, without waiting for
+    /// them: the next frame can be made, and go through the GP, meanwhile; its own `start`
+    /// (or `show`) waits for these PPs before it gives them the next. After the last,
+    /// [`Gpu::finish`] waits for the area to be written. Until then leave alone what the
+    /// frame reads: the textures it samples and the target.
+    ///
+    /// The times are this frame's GP and cleaning, `pps_us` the PPs of the frame before
+    /// (from their start to when this call saw them done, 0 with none), `total_us` what this
+    /// call took.
+    pub fn start(self) -> Result<Times, Error> {
+        self.run(false)
+    }
+
+    fn run(self, wait: bool) -> Result<Times, Error> {
+        let gpu = self.gpu;
         if let Some(error) = self.error {
             return Err(error);
         }
         if self.draws == 0 {
-            return Ok(Times::default());
+            return if wait { gpu.finish() } else { Ok(Times::default()) };
         }
-        let gpu = self.gpu;
         let mct = gpu.mct;
+        let set = gpu.set;
+        let called = mct.count();
+        if wait {
+            // Nothing else running: the times are this frame's alone.
+            gpu.land()?;
+        }
         let fixed = &mut *gpu.fixed;
         let mut plbu = Commands::new(&mut fixed.plbu_list.0[self.plbu_words..]);
         plbu.end();
         let plbu_bytes = (self.plbu_words * 4) as u32 + plbu.bytes();
         let vs_start = fixed.vs_list.0.as_ptr() as u32;
         let plbu_start = fixed.plbu_list.0.as_ptr() as u32;
-        let heap_start = fixed.heap.as_ptr() as u32;
+        let heap_start = fixed.sets[set].heap.as_ptr() as u32;
         let frame = GpFrame {
             vs_start,
             vs_end: vs_start + (self.vs_words * 4) as u32,
             plbu_start,
             plbu_end: plbu_start + plbu_bytes,
             heap_start,
-            heap_end: heap_start + size_of_val(&fixed.heap) as u32,
+            heap_end: heap_start + size_of_val(&fixed.sets[set].heap) as u32,
         };
-        let (start, length) = gpu.frame.used();
+        let (start, length) = gpu.frames[set].used();
         let cleaning = mct.count();
         if gpu.frame_nc {
             // The CPU's writes to the arena's alias out of the store buffers, to DRAM.
@@ -960,7 +1006,7 @@ impl<'g> Frame<'g> {
         } else {
             mmu::clean_dcache_range(start, length);
         }
-        gpu.frame_unclean = false;
+        gpu.frame_unclean[set] = false;
         mmu::clean_dcache_range(vs_start as usize, self.vs_words * 4);
         mmu::clean_dcache_range(plbu_start as usize, plbu_bytes as usize);
         let clean_us = (mct.count() - cleaning) / COUNTS_PER_US;
@@ -968,13 +1014,12 @@ impl<'g> Frame<'g> {
 
         let mali = gpu.mali;
         let begin = mct.count();
-        // A soft reset of each before each frame, as Linux gives them after each job: what they
-        // hold from the frame before goes.
+        // A soft reset before each frame, as Linux gives after each job: what the GP holds
+        // from the frame before goes.
         mali.reset_gp(mct, false).map_err(Error::Gp)?;
-        for index in 0..mali::PP_COUNT {
-            mali.reset_pp(index, mct, false).map_err(Error::Pp)?;
-        }
-        // The GPU's L2 may hold the last frame's uniforms.
+        // The GPU's L2 may hold the last frame's lists and uniforms. The PPs may be running
+        // the frame before: it is a read cache, emptied under running jobs by ARM's driver
+        // too (each job's start, the GP's while PPs run).
         mali.clear_l2(mct).map_err(Error::Gp)?;
         mali.start_gp(&frame).map_err(Error::Gp)?;
         let (gp_us, _) = mali.wait_gp(&frame, mct, TIMEOUT_US).map_err(|error| {
@@ -982,9 +1027,15 @@ impl<'g> Frame<'g> {
             Error::Gp(error)
         })?;
 
+        // The frame before's PPs, if they still run.
+        let (before_us, before_counts) = gpu.land()?;
+        for index in 0..mali::PP_COUNT {
+            mali.reset_pp(index, mct, false).map_err(Error::Pp)?;
+        }
         let area = self.area;
         let target = gpu.target;
         let corner = target.address + area.y * target.stride + area.x * 4;
+        let fixed = &*gpu.fixed;
         let frame_state = fixed.frame_state.0.as_ptr() as usize;
         let (across, down) = area.tiles();
         let pp_frame = PpFrame::clear(area.width, area.height, self.clear, corner, target.stride, frame_state)
@@ -992,8 +1043,35 @@ impl<'g> Frame<'g> {
         let pps = mct.count();
         for index in 0..mali::PP_COUNT {
             mali.set_pp_counters(index, gpu.pp_counters);
-            mali.start_pp(index, &pp_frame, fixed.streams[index].0.as_ptr() as u32).map_err(Error::Pp)?;
+            mali.start_pp(index, &pp_frame, fixed.sets[set].streams[index].0.as_ptr() as u32).map_err(Error::Pp)?;
         }
+        gpu.flying = Some(pps);
+        let (pps_us, pp_counts, from) = if wait {
+            let (us, counts) = gpu.land()?;
+            (us, counts, begin)
+        } else {
+            (before_us, before_counts, called)
+        };
+        Ok(Times { gp_us, pps_us, total_us: (mct.count() - from) / COUNTS_PER_US, pp_counts, clean_us, clean_bytes })
+    }
+}
+
+impl Gpu {
+    /// Waits for the PPs to end the frame they run ([`Frame::start`]): what it drew is in the
+    /// target after. Its `pps_us` (from the PPs' start to now), `pp_counts`, and in
+    /// `total_us` how long this waited; all 0 with no frame running.
+    pub fn finish(&mut self) -> Result<Times, Error> {
+        let began = self.mct.count();
+        let (pps_us, pp_counts) = self.land()?;
+        Ok(Times { pps_us, pp_counts, total_us: (self.mct.count() - began) / COUNTS_PER_US, ..Times::default() })
+    }
+
+    /// Waits for the PPs, if they run a frame: its time from their start and their counters.
+    fn land(&mut self) -> Result<(u64, [u64; 2]), Error> {
+        let Some(began) = self.flying.take() else {
+            return Ok((0, [0; 2]));
+        };
+        let (mali, mct) = (self.mali, self.mct);
         for index in 0..mali::PP_COUNT {
             mali.wait_pp(index, mct, TIMEOUT_US).map_err(|error| {
                 let _ = mali.hard_reset_pp(index, mct);
@@ -1002,14 +1080,14 @@ impl<'g> Frame<'g> {
         }
         let end = mct.count();
         let mut pp_counts = [0u64; 2];
-        if gpu.pp_counters.iter().any(Option::is_some) {
+        if self.pp_counters.iter().any(Option::is_some) {
             for index in 0..mali::PP_COUNT {
                 let n = mali.pp_counters(index);
                 pp_counts[0] += n[0] as u64;
                 pp_counts[1] += n[1] as u64;
             }
         }
-        Ok(Times { gp_us, pps_us: (end - pps) / COUNTS_PER_US, total_us: (end - begin) / COUNTS_PER_US, pp_counts, clean_us, clean_bytes })
+        Ok(((end - began) / COUNTS_PER_US, pp_counts))
     }
 }
 
