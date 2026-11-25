@@ -158,7 +158,7 @@ impl Arena {
     }
 
     /// `bytes` at a multiple of `align`, a power of two, left as they are.
-    fn alloc_raw(&mut self, bytes: usize, align: usize) -> Result<usize, Error> {
+    pub(crate) fn alloc_raw(&mut self, bytes: usize, align: usize) -> Result<usize, Error> {
         let start = (self.base + self.used).next_multiple_of(align) - self.base;
         if start + bytes > self.gpu_from {
             return Err(Error::OutOfMemory);

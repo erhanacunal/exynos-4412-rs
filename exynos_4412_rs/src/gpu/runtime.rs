@@ -783,6 +783,40 @@ impl<'g> MeshBuilder<'g> {
         self
     }
 
+    /// As [`attribute`](Self::attribute), the `count` values written by `fill` where the GPU
+    /// reads them (as it was left: write every one; a frame's memory may be uncached: in order,
+    /// and don't read it): for vertices put together from several places, without a copy in between.
+    pub fn attribute_with<const N: usize>(mut self, name: &'static str, count: usize, fill: impl FnOnce(&mut [[f32; N]])) -> Self {
+        if self.error.is_some() {
+            return self;
+        }
+        let Some(index) = self.program.attribute(name) else {
+            self.error = Some(Error::UnknownAttribute(name));
+            return self;
+        };
+        if self.vertices.is_some_and(|vertices| vertices != count) {
+            self.error = Some(Error::VertexCounts);
+            return self;
+        }
+        self.vertices = Some(count);
+        match self.arena.alloc_raw(count * N * 4, 64) {
+            Ok(address) => {
+                // SAFETY: just allocated, `count * N` floats, 64-byte aligned; nothing else
+                // refers to them.
+                let floats = unsafe { memory::floats(address, count * N) };
+                let (values, _) = floats.as_chunks_mut::<N>();
+                fill(values);
+                let info = (((N * 4) as u32) << 11) | (N as u32).saturating_sub(1);
+                if self.frame == 0 {
+                    mmu::clean_dcache_range(address, count * N * 4);
+                }
+                self.attributes[index] = Some([address as u32, info]);
+            }
+            Err(error) => self.error = Some(error),
+        }
+        self
+    }
+
     /// The mesh, if every attribute came, each of one count of vertices, triangles.
     pub fn build(self) -> Result<Mesh, Error> {
         if let Some(error) = self.error {
@@ -948,10 +982,12 @@ impl<'g> Frame<'g> {
         let (across, down) = self.area.tiles();
         let plb = self.gpu.fixed.sets[set].plb.as_ptr() as u32;
         let blocking = mali::Blocking::of(across as u32, down as u32);
-        for (pp, stream) in self.gpu.fixed.sets[set].streams.iter_mut().enumerate() {
-            let end = TileEnd::Shared(plb, blocking);
-            let words = mali::tile_stream(&mut stream.0, self.area.width, self.area.height, pp, mali::PP_COUNT, end, &keep);
-            mmu::clean_dcache_range(stream.0.as_ptr() as usize, words * 4);
+        let streams = self.gpu.fixed.sets[set].streams.each_mut().map(|stream| &mut stream.0[..]);
+        let starts = streams.each_ref().map(|stream| stream.as_ptr() as usize);
+        let end = TileEnd::Shared(plb, blocking);
+        let words = mali::tile_streams(streams, self.area.width, self.area.height, end, keep);
+        for (start, words) in starts.into_iter().zip(words) {
+            mmu::clean_dcache_range(start, words * 4);
         }
         // not a whole frame's: written again for the next
         self.gpu.streams_for[set] = None;

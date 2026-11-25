@@ -727,6 +727,56 @@ pub fn tile_stream(
     at + 4
 }
 
+/// As [`tile_stream`] for every PP at once, in one walk of the tiles: `streams[pp]` is PP
+/// `pp`'s. Returns the words written into each.
+pub fn tile_streams<const N: usize>(
+    mut streams: [&mut [u32]; N],
+    width: usize,
+    height: usize,
+    end: TileEnd,
+    keep: impl Fn(usize) -> bool,
+) -> [usize; N] {
+    let (tiles_x, tiles_y) = (width.div_ceil(TILE), height.div_ceil(TILE));
+    let mut at = [0; N];
+    // whose turn the next kept tile is, and where the tile is
+    let mut turn = 0;
+    let (mut x, mut y) = (0u32, 0u32);
+    for tile in 0..tiles_x * tiles_y {
+        let (tx, ty) = (x, y);
+        x += 1;
+        if x as usize == tiles_x {
+            (x, y) = (0, y + 1);
+        }
+        if !keep(tile) {
+            continue;
+        }
+        let (stream, at) = (&mut *streams[turn], &mut at[turn]);
+        turn += 1;
+        if turn == N {
+            turn = 0;
+        }
+        stream[*at] = 0;
+        stream[*at + 1] = 0xB800_0000 | tx | (ty << 8);
+        *at += 2;
+        let list = match end {
+            TileEnd::Bare => None,
+            TileEnd::EmptyList(list) => Some(list),
+            TileEnd::Blocks(blocks) => Some(blocks + tile as u32 * PLB_BLOCK as u32),
+            TileEnd::Shared(blocks, b) => Some(blocks + b.block(tx, ty) * PLB_BLOCK as u32),
+        };
+        if let Some(list) = list {
+            stream[*at] = 0xE000_0002 | ((list >> 3) & !0xE000_0003);
+            stream[*at + 1] = 0xB000_0000;
+            *at += 2;
+        }
+    }
+    for (stream, at) in streams.iter_mut().zip(&mut at) {
+        stream[*at..*at + 4].copy_from_slice(&[0, 0xBC00_0000, 0, 0]);
+        *at += 4;
+    }
+    at
+}
+
 /// An empty list of polygons for [`TileEnd::EmptyList`]: its end, as a stream's.
 pub const EMPTY_LIST: [u32; 4] = [0, 0xBC00_0000, 0, 0];
 
