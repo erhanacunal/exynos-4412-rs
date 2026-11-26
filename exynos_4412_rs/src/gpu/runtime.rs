@@ -44,6 +44,9 @@ const MAX_MAPPED: usize = 8;
 /// alpha), the `0x0C << 24` it always sets; the colour mask (bits 28-31) is kept. The shader
 /// compiler's state, with blending off, is the same with destination `ZERO`: 0x0C3B_1AD2.
 const BLEND_PREMULTIPLIED: u32 = 0x0C8B_C2D2;
+/// The same of source `ZERO` (0x03) and destination `SRC_ALPHA` (0x10; its four alpha bits 0):
+/// what is there times the source's alpha.
+const BLEND_DESTINATION_IN: u32 = 0x0C03_80D2;
 const COLOR_MASK: u32 = 0xF000_0000;
 /// Render state word 13 (`aux0`): forward pixel kill (lima_draw.c, `render->aux0 |= 0x1000`),
 /// which the shader compiler's state has on (no blending there).
@@ -96,6 +99,9 @@ pub enum Blend {
     /// Premultiplied "over": colour + (1 - alpha) x what is there, for colours already
     /// multiplied by their alpha.
     Premultiplied,
+    /// "Destination in": what is there (all four channels) times the source's alpha; the
+    /// source's colour isn't drawn. A coverage cuts what a frame holds to it.
+    DestinationIn,
 }
 
 /// What went wrong. The `&'static str`s are the names asked for.
@@ -1276,8 +1282,12 @@ impl Draw<'_, '_> {
         if self.depth_test {
             state[3] = (state[3] & !DEPTH_FUNC_MASK) | DEPTH_FUNC_LESS | DEPTH_TEST;
         }
-        if self.blend == Blend::Premultiplied {
-            state[2] = (state[2] & COLOR_MASK) | BLEND_PREMULTIPLIED;
+        if self.blend != Blend::Off {
+            let blend = match self.blend {
+                Blend::DestinationIn => BLEND_DESTINATION_IN,
+                _ => BLEND_PREMULTIPLIED,
+            };
+            state[2] = (state[2] & COLOR_MASK) | blend;
             // Forward pixel kill off: with it the PP drops fragments a later primitive covers,
             // as if that one were opaque; Mesa clears it whenever blending is on
             // (lima_draw.c, lima_pack_render_state: `if (rt->blend_enable) pixel_kill = false`).
