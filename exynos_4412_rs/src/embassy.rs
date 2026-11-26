@@ -162,6 +162,13 @@ impl Driver for MctDriver {
     }
 }
 
+/// Arms the comparator again for the next timer. Call it after something else has set the
+/// comparator while its interrupt was disabled in the GIC: [`crate::sleep::until`] does, and so
+/// does [`crate::standby::enter`] while the power key is held.
+pub fn rearm() {
+    critical_section::with(|cs| service_queue(&mut DRIVER.queue.borrow_ref_mut(cs)));
+}
+
 /// Starts the MCT counter and routes its comparator interrupt to CPU0, enabled. Call it on
 /// CPU0, after [`Gic::init`], before any timer is used.
 pub fn init() {
