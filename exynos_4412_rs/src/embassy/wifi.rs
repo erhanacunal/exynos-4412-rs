@@ -28,6 +28,13 @@
 //! than about [`SLICE`], the runner returns to the executor once a slice has passed, and goes on
 //! where it stopped when it is polled again.
 //!
+//! # Changing networks
+//!
+//! [`port`] makes the device without a joined chip: its link stays down until
+//! [`Port::serve`] serves a chip joined to some network, and goes down again when that returns,
+//! when the connection fails or when the caller stops it (to scan, or to leave for another
+//! network). The stack, its sockets and its address configuration outlive the networks.
+//!
 //! # Cores
 //!
 //! The channels between the runner and the stack are not shared across cores: run the runner and
@@ -36,7 +43,7 @@
 use core::cell::Cell;
 use core::future::pending;
 
-use embassy_futures::select::select4;
+use embassy_futures::select::{Either, select, select4};
 use embassy_net_driver_channel as ch;
 use embassy_net_driver_channel::driver::{HardwareAddress, LinkState};
 use embassy_sync::blocking_mutex::CriticalSectionMutex;
@@ -137,6 +144,61 @@ pub fn new<'d, const RX: usize, const TX: usize>(
     let (mut channel, device) = ch::new(state, HardwareAddress::Ethernet(supplicant.own()));
     channel.set_link_state(LinkState::Up);
     (device, Runner { chip, supplicant, report, wake, channel })
+}
+
+/// Serves a chip for the stack while it is joined to a network, one network after another: see
+/// [Changing networks](self#changing-networks).
+pub struct Port<'d> {
+    wake: EintInput,
+    channel: ch::Runner<'d, MTU>,
+}
+
+/// Why [`Port::serve`] returned.
+#[derive(Debug)]
+pub enum Served {
+    /// The connection failed: the chip is still up, with its radio prepared, and can scan and join
+    /// again.
+    Lost(Error),
+    /// The future it was given finished: the chip is still joined.
+    Stopped,
+}
+
+/// The device for `embassy_net::new` with the WiFi chip's address `own`, its link down, and the
+/// [`Port`] that serves a chip for it. [`Gic::init`](crate::drivers::gic::Gic::init) done, with
+/// the MMU on.
+pub fn port<'d, const RX: usize, const TX: usize>(state: &'d mut State<RX, TX>, own: [u8; 6]) -> (Device<'d>, Port<'d>) {
+    let wake = EintInput::new(bcm4334::HOST_WAKE, Pull::None).expect("the host wake line is on GPX0");
+    wake.arm(Trigger::RisingEdge);
+    let (mut channel, device) = ch::new(state, HardwareAddress::Ethernet(own));
+    channel.set_link_state(LinkState::Down);
+    (device, Port { wake, channel })
+}
+
+impl Port<'_> {
+    /// Serves `chip`, joined to a network by `supplicant`'s handshake ([`Bcm4334::connect`],
+    /// its host wake line on), with the link up, until the connection fails or `stop` finishes;
+    /// the link is down again when this returns. `report` hears of what happens to the
+    /// connection.
+    pub async fn serve(
+        &mut self,
+        chip: &mut Bcm4334,
+        supplicant: &mut Supplicant,
+        report: fn(Activity),
+        stop: impl core::future::Future<Output = ()>,
+    ) -> Served {
+        let Port { wake, channel } = self;
+        let (state, mut rx, mut tx) = channel.borrow_split();
+        state.set_link_state(LinkState::Up);
+        let mut link = Link { chip, supplicant, report, stats: STATS.lock(Cell::get) };
+        // (`serve` awaits only between whole reads and writes of the chip: stopping it there
+        // leaves the chip as it is between two)
+        let served = match select(link.serve(wake, &mut rx, &mut tx), stop).await {
+            Either::First(error) => Served::Lost(error),
+            Either::Second(()) => Served::Stopped,
+        };
+        state.set_link_state(LinkState::Down);
+        served
+    }
 }
 
 impl Runner<'_> {
