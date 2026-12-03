@@ -304,8 +304,17 @@ fn zeroed<T>() -> Box<T> {
     }
 }
 
-/// Writes a table's change out to DRAM, where the table walks read it (non-cacheable, `TTBR0`
-/// attributes 0, as `__exynos_mmu_on` sets them).
+/// A process's table walks: cacheable, write-back write-allocate, shareable (`TTBR0`'s
+/// IRGN, S, NOS, RGN: Linux's `TTB_FLAGS_SMP`). The Cortex-A9's walker reads through the L2
+/// (PL310), not the L1: a 4 KiB page's miss then costs two L2 hits, not two reads of DRAM
+/// (the kernel's own table, of 1 MiB sections, keeps the uncached walks `__exynos_mmu_on` set).
+/// The tables are Normal WBWA memory as these say; [`publish`] cleans a change past the L1
+/// (and the L2, to DRAM), where the walker sees it either way.
+const WALK_CACHED: usize = 1 << 6 | 1 << 5 | 1 << 3 | 1 << 1;
+
+/// Writes a table's change out to DRAM, where the table walks see it (the kernel's,
+/// non-cacheable: `TTBR0` attributes 0, as `__exynos_mmu_on` sets them; a process's through
+/// the L2, [`WALK_CACHED`]).
 fn publish<T>(entry: &T) {
     mmu::clean_dcache_range(entry as *const T as usize, size_of::<T>());
 }
@@ -426,7 +435,7 @@ impl AddressSpace {
     /// same in every table, so the kernel goes on as it was).
     pub fn activate(&self) {
         let table = &*self.l1 as *const L1 as usize;
-        switch(table, self.asid);
+        switch(table | WALK_CACHED, self.asid);
         ACTIVE[cpu::id()].store(table, Ordering::Relaxed);
     }
 }
