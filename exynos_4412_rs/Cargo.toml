@@ -17,6 +17,8 @@ embassy = ["dep:embassy-executor", "dep:embassy-time-driver", "dep:embassy-time-
 wifi-net = ["embassy", "dep:embassy-net-driver-channel", "dep:embassy-futures"]
 # The global allocator, TLSF over the region link.x reserves: the `heap` module.
 heap = ["dep:rlsf"]
+# User mode and address spaces: the `user` module (needs a global allocator).
+user = []
 
 [dependencies]
 smoltcp = { version = "0.14", default-features = false, features = ["medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-dhcpv4", "socket-icmp", "auto-icmp-echo-reply"] }

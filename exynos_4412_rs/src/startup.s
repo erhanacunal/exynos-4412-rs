@@ -6,6 +6,7 @@
 .arm
 .fpu vfpv3
 
+.equ MODE_USR, 0x10
 .equ MODE_FIQ, 0x11
 .equ MODE_IRQ, 0x12
 .equ MODE_SVC, 0x13
@@ -32,6 +33,36 @@
 
 @ arch/arm/include/asm/domain.h:48,56, same value as mmu.rs.
 .equ DACR_DOMAIN0_CLIENT, 1
+@ mmu::DACR_KERNEL and mmu::DACR_USER: the user window's domain 1 closed, then open.
+.equ DACR_KERNEL, 0x1
+.equ DACR_USER, 0x5
+
+@ exceptions::ExceptionFrame, byte offsets.
+.equ FRAME_D16, 64
+.equ FRAME_FPSCR, 192
+.equ FRAME_R, 196
+.equ FRAME_RETURN, 252
+.equ FRAME_SPSR, 256
+.equ FRAME_SIZE, 260
+
+@ user::Context, byte offsets (asserted there).
+.equ CTX_SP, 52
+.equ CTX_PC, 60
+.equ CTX_D, 80
+
+@ A core's slot in __exynos_user_slots: what enter_user keeps of the kernel.
+.equ SLOT_SP, 0
+.equ SLOT_CTX, 4
+.equ SLOT_CPSR, 8
+.equ SLOT_FPSCR, 12
+
+@ user::Exit's reasons, as enter_user returns them.
+.equ EXIT_SVC, 0
+.equ EXIT_UNDEF, 1
+.equ EXIT_PREFETCH, 2
+.equ EXIT_DATA, 3
+.equ EXIT_IRQ, 4
+.equ EXIT_FIQ, 5
 
 @ UART2 UTXH: soc.rs UART2_BASE + 0x20 (drivers/uart.rs), for the bring-up markers below.
 .equ MARKER_UTXH, 0x13820020
@@ -442,10 +473,23 @@ __exynos_vectors:
     b       __exynos_exc_fiq                @ 0x1c FIQ
 .size __exynos_vectors, . - __exynos_vectors
 
+@ \reg = this core's slot in __exynos_user_slots; clobbers \tmp.
+.macro USER_SLOT reg, tmp
+    mrc     p15, 0, \tmp, c0, c0, 5        @ MPIDR
+    and     \tmp, \tmp, #3
+    movw    \reg, #:lower16:__exynos_user_slots
+    movt    \reg, #:upper16:__exynos_user_slots
+    add     \reg, \reg, \tmp, lsl #4
+.endm
+
 @ Builds the `ExceptionFrame` (see exceptions.rs), calls `\handler(&mut frame)`
 @ and resumes at frame.return_addr with frame.spsr.
 @ `\adjust` turns the banked LR into that resume address.
-.macro EXCEPTION_STUB label, adjust, mode, handler
+@ From user mode (user.rs) the user window is closed first (DACR) and the kernel's FPSCR
+@ put back; `\handler` is called only if `\from_user` (an interrupt is the kernel's
+@ wherever it lands), then the process's registers go to its context and enter_user returns
+@ `\reason` to the kernel: __exynos_user_exit.
+.macro EXCEPTION_STUB label, adjust, mode, handler, reason, from_user
 .type \label, %function
 \label:
     sub     lr, lr, #\adjust
@@ -457,6 +501,10 @@ __exynos_vectors:
     vpush   {d0-d7}
     mov     r0, sp                          @ argument: frame pointer
     mov     r4, sp                          @ callee-saved copy of the frame pointer
+    ldr     r1, [sp, #FRAME_SPSR]
+    and     r1, r1, #0x1f
+    cmp     r1, #MODE_USR
+    beq     1f
     bic     sp, sp, #7                      @ AAPCS: 8-byte aligned at the call
     bl      \handler
     mov     sp, r4
@@ -467,6 +515,18 @@ __exynos_vectors:
     pop     {r0-r12, lr}
     clrex                                   @ the interrupted LDREX must not succeed
     rfeia   sp!
+1:  mov     r1, #DACR_KERNEL
+    mcr     p15, 0, r1, c3, c0, 0           @ DACR: the user window closed
+    isb
+    USER_SLOT r5, r1
+    ldr     r1, [r5, #SLOT_FPSCR]
+    vmsr    fpscr, r1
+.if \from_user
+    bic     sp, sp, #7
+    bl      \handler
+.endif
+    mov     r1, #\reason
+    b       __exynos_user_exit
 .size \label, . - \label
 .endm
 
@@ -475,11 +535,100 @@ __exynos_vectors:
 @   prefetch abort: LR-4 is the faulting instruction.
 @   data abort: LR-8 is the faulting instruction.
 @   IRQ, FIQ: LR-4 is the instruction to resume.
-EXCEPTION_STUB __exynos_exc_undef,          0, MODE_UND, handle_undef
-EXCEPTION_STUB __exynos_exc_svc,            0, MODE_SVC, handle_svc
-EXCEPTION_STUB __exynos_exc_prefetch_abort, 4, MODE_ABT, handle_prefetch_abort
-EXCEPTION_STUB __exynos_exc_data_abort,     8, MODE_ABT, handle_data_abort
-EXCEPTION_STUB __exynos_exc_irq,            4, MODE_IRQ, handle_irq
-EXCEPTION_STUB __exynos_exc_fiq,            4, MODE_FIQ, handle_fiq
+EXCEPTION_STUB __exynos_exc_undef,          0, MODE_UND, handle_undef,          EXIT_UNDEF,    0
+EXCEPTION_STUB __exynos_exc_svc,            0, MODE_SVC, handle_svc,            EXIT_SVC,      0
+EXCEPTION_STUB __exynos_exc_prefetch_abort, 4, MODE_ABT, handle_prefetch_abort, EXIT_PREFETCH, 0
+EXCEPTION_STUB __exynos_exc_data_abort,     8, MODE_ABT, handle_data_abort,     EXIT_DATA,     0
+EXCEPTION_STUB __exynos_exc_irq,            4, MODE_IRQ, handle_irq,            EXIT_IRQ,      1
+EXCEPTION_STUB __exynos_exc_fiq,            4, MODE_FIQ, handle_fiq,            EXIT_FIQ,      1
 
+@ user::enter_user: r0 = the process's Context. Keeps the kernel's callee-saved registers on
+@ its SVC stack and the stack, the context, CPSR and FPSCR in this core's slot, loads the
+@ process's registers and returns to user mode. Comes back (to the caller of this, through
+@ __exynos_user_exit) with r0 = the reason, when an exception takes the core from the process.
+.global __exynos_enter_user
+.type __exynos_enter_user, %function
+__exynos_enter_user:
+    push    {r4-r12, lr}                    @ r12 too: the stack stays 8-byte aligned
+    vpush   {d8-d15}
+    USER_SLOT r5, r1
+    mrs     r2, cpsr
+    vmrs    r3, fpscr
+    cpsid   if                              @ till the rfe: nothing may see half a process
+    str     sp, [r5, #SLOT_SP]
+    str     r0, [r5, #SLOT_CTX]
+    str     r2, [r5, #SLOT_CPSR]
+    str     r3, [r5, #SLOT_FPSCR]
+    add     r1, r0, #CTX_SP
+    ldm     r1, {sp, lr}^                   @ the user mode's banked SP and LR
+    nop                                     @ no banked register read right after an LDM ^
+    add     r1, r0, #CTX_D
+    vldmia  r1!, {d0-d15}
+    vldmia  r1, {d16-d31}
+    ldr     r1, [r0, #(CTX_D - 12)]         @ ctx.fpscr
+    vmsr    fpscr, r1
+    mov     r1, #DACR_USER
+    mcr     p15, 0, r1, c3, c0, 0           @ DACR: the user window open
+    isb
+    add     lr, r0, #CTX_PC                 @ pc, then cpsr: what rfe loads
+    ldm     r0, {r0-r12}
+    clrex
+    rfeia   lr
+.size __exynos_enter_user, . - __exynos_enter_user
+
+@ From an exception stub, in its mode with IRQ masked: r4 = the frame on that mode's stack,
+@ r5 = this core's slot, r1 = the reason. The process's registers into its context (the
+@ frame's, its banked SP and LR, d8-d15 still in the registers, the fault's status and
+@ address), the mode's stack as before the exception, then back in SVC mode on the kernel's
+@ stack, returning from __exynos_enter_user with r0 = the reason.
+.type __exynos_user_exit, %function
+__exynos_user_exit:
+    ldr     r0, [r5, #SLOT_CTX]
+    add     r2, r4, #FRAME_R
+    mov     r3, r0
+    ldm     r2!, {r6-r12}                   @ r0-r6
+    stm     r3!, {r6-r12}
+    ldm     r2!, {r6-r11}                   @ r7-r12
+    stm     r3!, {r6-r11}
+    stm     r3, {sp, lr}^                   @ the user mode's banked SP and LR
+    cmp     r1, #EXIT_FIQ                   @ FIQ mode banks r8-r12: the frame has its own
+    addeq   r6, r0, #32
+    stmeq   r6, {r8-r12}^
+    add     r3, r3, #8
+    ldr     r6, [r4, #FRAME_RETURN]
+    ldr     r7, [r4, #FRAME_SPSR]
+    ldr     r8, [r4, #FRAME_FPSCR]
+    stm     r3!, {r6-r8}                    @ pc, cpsr, fpscr
+    mov     r6, #0
+    mov     r7, #0
+    cmp     r1, #EXIT_PREFETCH
+    mrceq   p15, 0, r6, c5, c0, 1           @ IFSR
+    mrceq   p15, 0, r7, c6, c0, 2           @ IFAR
+    cmp     r1, #EXIT_DATA
+    mrceq   p15, 0, r6, c5, c0, 0           @ DFSR
+    mrceq   p15, 0, r7, c6, c0, 0           @ DFAR
+    stm     r3!, {r6, r7}                   @ fsr, far
+    vldmia  r4, {d0-d7}
+    add     r2, r4, #FRAME_D16
+    vldmia  r2, {d16-d31}
+    vstmia  r3!, {d0-d15}
+    vstmia  r3, {d16-d31}
+    add     sp, r4, #FRAME_SIZE
+    cps     #MODE_SVC
+    ldr     sp, [r5, #SLOT_SP]
+    ldr     r2, [r5, #SLOT_CPSR]
+    mov     r0, r1
+    vpop    {d8-d15}
+    pop     {r4-r12, lr}
+    msr     cpsr_cx, r2                     @ the kernel's mode and masks, as it called
+    bx      lr
+.size __exynos_user_exit, . - __exynos_user_exit
+
+.popsection
+
+.pushsection .bss.exynos_user_slots, "aw", %nobits
+.p2align 4
+.global __exynos_user_slots
+__exynos_user_slots:
+    .space  16 * 4                          @ a slot per core: SLOT_*
 .popsection

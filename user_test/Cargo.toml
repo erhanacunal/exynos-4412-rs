@@ -1,0 +1,9 @@
+[package]
+name = "user_test"
+version = "0.1.0"
+edition = "2024"
+description = "User mode and address spaces test for exynos_4412_rs"
+license = "MIT"
+
+[dependencies]
+exynos_4412_rs = { path = "../exynos_4412_rs", features = ["heap", "user"] }

@@ -56,6 +56,8 @@ pub mod soc;
 pub mod time;
 pub mod touch;
 pub mod usb;
+#[cfg(feature = "user")]
+pub mod user;
 pub mod wav;
 
 pub mod sleep;

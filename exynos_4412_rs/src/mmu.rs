@@ -9,10 +9,14 @@
 //! | Range | Mapping | Reason |
 //! |---|---|---|
 //! | `0x0000_0000..0x0010_0000` | fault | catches null pointers |
-//! | `0x0010_0000..DRAM` | Device, execute-never | SYSRAM and peripherals; never speculated |
+//! | `0x0010_0000..0x2000_0000` | Device, execute-never | SYSRAM and peripherals; never speculated |
+//! | `0x2000_0000..0x4000_0000` | fault | [`USER_START`]..[`USER_END`]: a process's pages, in its own table ([`crate::user`]) |
 //! | DRAM | Normal, write-back write-allocate, Shareable | [`soc::DRAM_BASE`] |
 //! | `0xC000_0000`, 1 GiB | Normal, non-cacheable, execute-never | [`DRAM_UNCACHED`]: the start of DRAM again, to see what DRAM holds |
 //! | rest above DRAM | fault | not ours: speculative accesses must not reach it |
+//!
+//! Every section is for privileged code only (AP 01): user mode reaches nothing here, only
+//! the pages a process's table maps in the user window, domain [`USER_DOMAIN`].
 //!
 //! # After [`enable`]
 //!
@@ -41,8 +45,26 @@ use crate::drivers::l2c::L2c;
 use crate::drivers::scu::Scu;
 use crate::soc;
 
-const SECTION_SIZE: usize = 1 << 20;
-const TABLE_ENTRIES: usize = 4096;
+pub(crate) const SECTION_SIZE: usize = 1 << 20;
+pub(crate) const TABLE_ENTRIES: usize = 4096;
+
+/// The user window's start: a process's pages are mapped from here, in its own table. No SFR of
+/// the SoC is in `USER_START..USER_END` (they end at `0x1400_0000`); the kernel's table leaves it
+/// unmapped.
+pub const USER_START: usize = 0x2000_0000;
+/// The user window's end, the start of DRAM: 512 MiB of addresses for a process.
+pub const USER_END: usize = 0x4000_0000;
+/// The domain of the user window's tables. The kernel's sections are domain 0.
+pub const USER_DOMAIN: u32 = 1;
+/// `DACR` while privileged code runs: domain 0 client, the user window's domain no access, so
+/// the kernel can neither touch nor run a user page by mistake (the A9 has no PAN or PXN; Linux's
+/// `CONFIG_CPU_SW_DOMAIN_PAN`). `__exynos_mmu_on` sets it, `startup.s` again on every exception
+/// from user mode.
+pub const DACR_KERNEL: u32 = 0b01;
+/// `DACR` while user mode runs: both domains client, the descriptors' AP deciding.
+pub const DACR_USER: u32 = 0b01 | (0b01 << (2 * USER_DOMAIN));
+
+const _: () = assert!(USER_END == soc::DRAM_BASE && USER_START.is_multiple_of(SECTION_SIZE));
 
 /// Where the start of DRAM shows a second time, without the caches: a read there gets what DRAM
 /// holds, whatever the caches hold for the same address. It is for checking cache maintenance,
@@ -82,16 +104,17 @@ const SECT_C: u32 = 1 << 3;
 const SECT_XN: u32 = 1 << 4;
 /// Line 36 `PMD_SECT_S`.
 const SECT_S: u32 = 1 << 16;
-/// Lines 32-33 `PMD_SECT_AP_WRITE | PMD_SECT_AP_READ`: full access, domain 0 implied.
-const SECT_AP_FULL: u32 = (1 << 10) | (1 << 11);
+/// Line 32 `PMD_SECT_AP_WRITE` alone: AP 01, read and write at PL1, no access from user
+/// mode (ARMv7-A ARM, B3.7.1, with `SCTLR.AFE` 0). Domain 0 implied.
+const SECT_AP_PRIV: u32 = 1 << 10;
 /// Line 34 `PMD_SECT_TEX(1)`; line 46 `PMD_SECT_WBWA` adds C and B.
 const SECT_TEX1: u32 = 1 << 12;
 
-const DEVICE: u32 = SECT | SECT_AP_FULL | SECT_B | SECT_XN;
-const NORMAL_WBWA: u32 = SECT | SECT_AP_FULL | SECT_TEX1 | SECT_C | SECT_B | SECT_S;
+const DEVICE: u32 = SECT | SECT_AP_PRIV | SECT_B | SECT_XN;
+const NORMAL_WBWA: u32 = SECT | SECT_AP_PRIV | SECT_TEX1 | SECT_C | SECT_B | SECT_S;
 /// TEX 1 with C 0 and B 0: Normal, non-cacheable, inner and outer (ARMv7-A ARM, short-descriptor
 /// memory region attributes, TEX remap off). Linux 5.15.198 has no section macro for it.
-const NORMAL_UNCACHED: u32 = SECT | SECT_AP_FULL | SECT_TEX1 | SECT_S | SECT_XN;
+const NORMAL_UNCACHED: u32 = SECT | SECT_AP_PRIV | SECT_TEX1 | SECT_S | SECT_XN;
 
 const _: () = assert!(
     soc::DRAM_BASE.is_multiple_of(SECTION_SIZE) && soc::DRAM_SIZE.is_multiple_of(SECTION_SIZE)
@@ -112,7 +135,9 @@ const fn build_table() -> TranslationTable {
     let mut index = 1;
     while index < dram_end {
         let attributes = if index < dram_start { DEVICE } else { NORMAL_WBWA };
-        entries[index] = (index * SECTION_SIZE) as u32 | attributes;
+        if index < USER_START / SECTION_SIZE || index >= USER_END / SECTION_SIZE {
+            entries[index] = (index * SECTION_SIZE) as u32 | attributes;
+        }
         index += 1;
     }
     let alias_start = DRAM_UNCACHED / SECTION_SIZE;
@@ -125,6 +150,13 @@ const fn build_table() -> TranslationTable {
 }
 
 static TABLE: TranslationTable = build_table();
+
+/// The kernel's translation table: what every core's `TTBR0` holds while no process's table is
+/// active, and what a process's table starts as a copy of.
+#[cfg(feature = "user")]
+pub(crate) fn kernel_table() -> &'static [u32; TABLE_ENTRIES] {
+    &TABLE.0
+}
 
 // Read by `__exynos_mmu_on` while the MMU is off. A `sym` operand keeps the table alive
 // through LTO, and the table never changes, so this needs no coherency.
