@@ -428,8 +428,8 @@ dependencies = [
 
 [[package]]
 name = "ext4_rs"
-version = "2.0.0"
-source = "git+https://github.com/erhanacunal/ext4_rs?branch=main#52510ee9cedd2fba2a63a58bd73ad405ae4c47e4"
+version = "3.0.0"
+source = "git+https://github.com/erhanacunal/ext4_rs?rev=acb143eaa1bb4e9908496fe19a6d49cbc7606098#acb143eaa1bb4e9908496fe19a6d49cbc7606098"
 
 [[package]]
 name = "ext4_test"

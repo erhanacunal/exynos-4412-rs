@@ -51,18 +51,18 @@ impl From<ext4_rs::Error> for Error {
 /// Mounts USERDATA. `None`: USERDATA holds no ext4 of ours (none, one with features `ext4_rs`
 /// does not handle such as a Linux rootfs, or there is no partition 10), so CACHE is the place;
 /// ours failing to mount is an error, not a reason to fall back. [`finish`] unmounts.
-pub fn mount(card: Mmc, rca: u16) -> Option<Result<Fs, Error>> {
+pub async fn mount(card: Mmc, rca: u16) -> Option<Result<Fs, Error>> {
     // SAFETY: see `Bounce`: this is the only reference while `f` runs.
     let bounce: &'static mut [u8] = unsafe { &mut *BOUNCE.0.get() };
     let mut device = PartitionBlocks::new(card, rca, PARTITION, bounce, || 0).ok()?;
     let mut block = [0u8; ext4_rs::BLOCK_SIZE];
-    if device.read(0, &mut block).is_err() {
+    if device.read(0, &mut block).await.is_err() {
         return Some(Err(Error::Card("USERDATA read")));
     }
     if u16::from_le_bytes([block[MAGIC_AT], block[MAGIC_AT + 1]]) != MAGIC {
         return None;
     }
-    match Ext4::mount(device, OPTIONS) {
+    match Ext4::mount(device, OPTIONS).await {
         Ok(fs) => {
             // Only the first mount after a power loss sees it: it leaves the file system clean.
             match fs.mount_state() {
@@ -78,8 +78,8 @@ pub fn mount(card: Mmc, rca: u16) -> Option<Result<Fs, Error>> {
 }
 
 /// Unmounts after a call whose result was `result`; the first failure wins.
-pub fn finish<T>(fs: Fs, result: Result<T, Error>) -> Result<T, Error> {
-    let unmounted = fs.unmount();
+pub async fn finish<T>(fs: Fs, result: Result<T, Error>) -> Result<T, Error> {
+    let unmounted = fs.unmount().await;
     match (result, unmounted) {
         (Err(error), _) => Err(error),
         (Ok(_), Err(error)) => Err(Error::Ext4(error)),
@@ -94,39 +94,39 @@ fn path(dir: &str, name: &str) -> String {
 
 /// Reads `<dir>/<name>` whole into the start of `buf`; its length. [`Error::BadFile`] when it is
 /// longer than `buf`.
-pub fn read_file(fs: &mut Fs, dir: &str, name: &str, buf: &mut [u8]) -> Result<usize, Error> {
-    let ino = fs.lookup(&path(dir, name))?.ok_or(Error::NotFound)?;
-    let len = fs.metadata(ino)?.size;
+pub async fn read_file(fs: &mut Fs, dir: &str, name: &str, buf: &mut [u8]) -> Result<usize, Error> {
+    let ino = fs.lookup(&path(dir, name)).await?.ok_or(Error::NotFound)?;
+    let len = fs.metadata(ino).await?.size;
     if len > buf.len() as u64 {
         return Err(Error::BadFile);
     }
     let len = len as usize;
-    if fs.read_at(ino, 0, &mut buf[..len])? != len {
+    if fs.read_at(ino, 0, &mut buf[..len]).await? != len {
         return Err(Error::BadFile);
     }
     Ok(len)
 }
 
 /// Reads `<dir>/<name>` from `offset`, into all of `buf`.
-pub fn read_exact_at(fs: &mut Fs, dir: &str, name: &str, offset: u64, buf: &mut [u8]) -> Result<u64, Error> {
-    let ino = fs.lookup(&path(dir, name))?.ok_or(Error::NotFound)?;
-    let size = fs.metadata(ino)?.size;
-    if fs.read_at(ino, offset, buf)? != buf.len() {
+pub async fn read_exact_at(fs: &mut Fs, dir: &str, name: &str, offset: u64, buf: &mut [u8]) -> Result<u64, Error> {
+    let ino = fs.lookup(&path(dir, name)).await?.ok_or(Error::NotFound)?;
+    let size = fs.metadata(ino).await?.size;
+    if fs.read_at(ino, offset, buf).await? != buf.len() {
         return Err(Error::BadFile);
     }
     Ok(size)
 }
 
-pub fn exists(fs: &mut Fs, dir: &str, name: &str) -> Result<bool, Error> {
-    match fs.lookup(&path(dir, name)) {
+pub async fn exists(fs: &mut Fs, dir: &str, name: &str) -> Result<bool, Error> {
+    match fs.lookup(&path(dir, name)).await {
         Ok(found) => Ok(found.is_some()),
         Err(ext4_rs::Error::NotFound) => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
 
-fn ensure_dir(fs: &mut Fs, dir: &str) -> Result<(), Error> {
-    match fs.mkdir(&format!("/{}", dir).to_ascii_lowercase()) {
+async fn ensure_dir(fs: &mut Fs, dir: &str) -> Result<(), Error> {
+    match fs.mkdir(&format!("/{}", dir).to_ascii_lowercase()).await {
         Ok(_) | Err(ext4_rs::Error::Exists) => Ok(()),
         Err(error) => Err(error.into()),
     }
@@ -134,36 +134,36 @@ fn ensure_dir(fs: &mut Fs, dir: &str) -> Result<(), Error> {
 
 /// Writes `parts`, one after the other, as `<dir>/<name>` (making `dir` if needed): under a
 /// temporary name first, then renamed over the old file.
-pub fn write_file(fs: &mut Fs, dir: &str, name: &str, parts: &[&[u8]]) -> Result<(), Error> {
-    ensure_dir(fs, dir)?;
+pub async fn write_file(fs: &mut Fs, dir: &str, name: &str, parts: &[&[u8]]) -> Result<(), Error> {
+    ensure_dir(fs, dir).await?;
     let target = path(dir, name);
     let temporary = format!("{}.new", target);
-    match fs.remove(&temporary) {
+    match fs.remove(&temporary).await {
         Ok(()) | Err(ext4_rs::Error::NotFound) => {}
         Err(error) => return Err(error.into()),
     }
-    let ino = fs.create(&temporary)?;
+    let ino = fs.create(&temporary).await?;
     let mut at = 0u64;
     for part in parts {
-        if fs.write_at(ino, at, part)? != part.len() {
+        if fs.write_at(ino, at, part).await? != part.len() {
             return Err(Error::Ext4(ext4_rs::Error::NoSpace));
         }
         at += part.len() as u64;
     }
-    fs.rename(&temporary, &target)?;
-    fs.sync()?;
+    fs.rename(&temporary, &target).await?;
+    fs.sync().await?;
     Ok(())
 }
 
 /// Creates `<dir>/<name>` empty if it is not there (making `dir`), or deletes it.
-pub fn set_present(fs: &mut Fs, dir: &str, name: &str, on: bool) -> Result<(), Error> {
-    let present = exists(fs, dir, name)?;
+pub async fn set_present(fs: &mut Fs, dir: &str, name: &str, on: bool) -> Result<(), Error> {
+    let present = exists(fs, dir, name).await?;
     if on && !present {
-        ensure_dir(fs, dir)?;
-        fs.create(&path(dir, name))?;
+        ensure_dir(fs, dir).await?;
+        fs.create(&path(dir, name)).await?;
     } else if !on && present {
-        fs.remove(&path(dir, name))?;
+        fs.remove(&path(dir, name)).await?;
     }
-    fs.sync()?;
+    fs.sync().await?;
     Ok(())
 }

@@ -1047,7 +1047,7 @@ mod asynch {
     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
     use embassy_sync::mutex::Mutex;
     use embassy_sync::waitqueue::AtomicWaker;
-    use embassy_time::{Duration, Instant, Timer, with_timeout};
+    use embassy_time::{Duration, Instant};
     use tock_registers::interfaces::{Readable, Writeable};
 
     use super::{
@@ -1130,11 +1130,16 @@ mod asynch {
         }
     }
 
-    /// Awaits the end of the data phase of a started transfer.
-    async fn wait_data(dma_done: u32) -> Result<(), Error> {
+    /// Awaits the end of the data phase of a started transfer, until `deadline` (looked at
+    /// each time it is polled: no timer, so a future polled with any waker works, its caller
+    /// polling it again now and then if the interrupt may be lost).
+    async fn wait_data(dma_done: u32, deadline: Instant) -> Result<(), Error> {
         poll_fn(|cx| {
             if let Some(result) = dma_progress(dma_done) {
                 return Poll::Ready(result);
+            }
+            if Instant::now() > deadline {
+                return Poll::Ready(Err(Error::Dma(dma_state())));
             }
             WAKER.register(cx.waker());
             // The data-over interrupt, until it has come; the IDMAC's, through IDINTEN, ends it.
@@ -1167,10 +1172,10 @@ mod asynch {
             let mut transfer = InFlight { dma_done: 0, multiple, finished: true };
             transfer.dma_done = self.start_dma(lba, length, ring, direction)?;
             transfer.finished = false;
-            let result = with_timeout(TIMEOUT, wait_data(transfer.dma_done)).await;
+            let result = wait_data(transfer.dma_done, Instant::now() + TIMEOUT).await;
             // Done, failed or timed out: nothing is left to wait for.
             transfer.finished = true;
-            result.map_err(|_| Error::Dma(dma_state()))??;
+            result?;
             quiet();
             if multiple {
                 wait_auto_stop()?;
@@ -1216,14 +1221,15 @@ mod asynch {
             Ok(())
         }
 
-        /// As `wait_programmed`, sleeping [`BUSY_POLL`] between looks.
+        /// As `wait_programmed`, yielding between looks, [`BUSY_POLL`] apart (no timer: polled
+        /// with any waker).
         async fn wait_programmed_async(&self, rca: u16) -> Result<(), Error> {
             let deadline = Instant::now() + TIMEOUT;
             while regs().status.get() & STATUS_BUSY != 0 {
                 if Instant::now() > deadline {
                     return Err(Error::Timeout(regs().rintsts.get()));
                 }
-                Timer::after(BUSY_POLL).await;
+                pause(BUSY_POLL).await;
             }
             loop {
                 let status = self.read_status(rca)?;
@@ -1233,9 +1239,22 @@ mod asynch {
                 if Instant::now() > deadline {
                     return Err(Error::NotReady(status));
                 }
-                Timer::after(BUSY_POLL).await;
+                pause(BUSY_POLL).await;
             }
         }
+    }
+
+    /// At least `time`, yielding (waking itself) meanwhile: the executor's other tasks run.
+    async fn pause(time: Duration) {
+        let until = Instant::now() + time;
+        poll_fn(|cx| {
+            if Instant::now() >= until {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await
     }
 
     impl MmcWriter {
@@ -1249,6 +1268,15 @@ mod asynch {
                 return Err(WriteError::OutOfRange);
             }
             self.card.write_blocks_async(self.partition.start + block, data, self.rca).await.map_err(WriteError::Card)
+        }
+
+        /// As [`read`](Self::read), with the transfer awaited: see [`Mmc::read_blocks_async`].
+        pub async fn read_async(&self, block: u32, buffer: &mut [u8]) -> Result<(), WriteError> {
+            let blocks = (buffer.len() / BLOCK_SIZE) as u64;
+            if u64::from(block) + blocks > u64::from(self.partition.count) {
+                return Err(WriteError::OutOfRange);
+            }
+            self.card.read_blocks_async(self.partition.start + block, buffer).await.map_err(WriteError::Card)
         }
     }
 }

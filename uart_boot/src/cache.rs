@@ -105,22 +105,25 @@ pub fn medium() -> &'static str {
 /// whichever runs.
 fn with_storage<C, T>(
     with: C,
-    on_ext4: impl FnOnce(&mut userdata::Fs, C) -> Result<T, Error>,
+    on_ext4: impl AsyncFnOnce(&mut userdata::Fs, C) -> Result<T, Error>,
     on_fat: impl FnOnce(&Volumes<'_>, C) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let (card, rca) = open_card()?;
-    match userdata::mount(card, rca) {
-        Some(mounted) => {
-            unsafe { ON_USERDATA = true };
-            let mut fs = mounted?;
-            let result = on_ext4(&mut fs, with);
-            userdata::finish(fs, result)
+    // The card's transfers are polled: each future is ready on its first poll.
+    exynos_4412_ext4::block_on(async {
+        match userdata::mount(card, rca).await {
+            Some(mounted) => {
+                unsafe { ON_USERDATA = true };
+                let mut fs = mounted?;
+                let result = on_ext4(&mut fs, with).await;
+                userdata::finish(fs, result).await
+            }
+            None => {
+                unsafe { ON_USERDATA = false };
+                with_volumes(|volumes| on_fat(volumes, with))
+            }
         }
-        None => {
-            unsafe { ON_USERDATA = false };
-            with_volumes(|volumes| on_fat(volumes, with))
-        }
-    }
+    })
 }
 
 /// The eMMC, on its user area, and the card's address.
@@ -156,7 +159,7 @@ fn with_volumes<T>(f: impl FnOnce(&Volumes<'_>) -> Result<T, Error>) -> Result<T
 /// Reads the saved application into `stage` (at most `stage.len()` bytes) and checks its CRC.
 /// Returns its length.
 pub fn load(stage: &mut [u8]) -> Result<usize, Error> {
-    let len = with_storage(&mut *stage, |fs, stage| load_ext4(fs, stage), |volumes, stage| load_fat(volumes, stage))?;
+    let len = with_storage(&mut *stage, async |fs, stage| load_ext4(fs, stage).await, |volumes, stage| load_fat(volumes, stage))?;
     let header = unsafe { HEADER };
     let want = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
     let got = crc32(&stage[..len]);
@@ -178,14 +181,14 @@ fn image_len(header: &[u8; HEADER_BYTES]) -> Result<usize, Error> {
     Ok(u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize)
 }
 
-fn load_ext4(fs: &mut userdata::Fs, stage: &mut [u8]) -> Result<usize, Error> {
+async fn load_ext4(fs: &mut userdata::Fs, stage: &mut [u8]) -> Result<usize, Error> {
     let mut header = [0u8; HEADER_BYTES];
-    let size = userdata::read_exact_at(fs, DIR, FILE, 0, &mut header)?;
+    let size = userdata::read_exact_at(fs, DIR, FILE, 0, &mut header).await?;
     let len = image_len(&header)?;
     if len > stage.len() || size != (HEADER_BYTES + len) as u64 {
         return Err(Error::BadFile);
     }
-    userdata::read_exact_at(fs, DIR, FILE, HEADER_BYTES as u64, &mut stage[..len])?;
+    userdata::read_exact_at(fs, DIR, FILE, HEADER_BYTES as u64, &mut stage[..len]).await?;
     Ok(len)
 }
 
@@ -218,7 +221,7 @@ fn load_fat(volumes: &Volumes<'_>, stage: &mut [u8]) -> Result<usize, Error> {
 
 /// Whether [`STAY_FILE`] is there. A CACHE without `FERRITE`, or without FAT32, says no.
 pub fn stay() -> Result<bool, Error> {
-    let found = with_storage((), |fs, ()| if userdata::exists(fs, DIR, STAY_FILE)? { Ok(()) } else { Err(Error::NotFound) }, |volumes, ()| {
+    let found = with_storage((), async |fs, ()| if userdata::exists(fs, DIR, STAY_FILE).await? { Ok(()) } else { Err(Error::NotFound) }, |volumes, ()| {
         let volume = volumes.open_volume(VolumeIdx(0))?;
         let root = volume.open_root_dir()?;
         let dir = root.open_dir(DIR)?;
@@ -234,7 +237,7 @@ pub fn stay() -> Result<bool, Error> {
 
 /// Creates [`STAY_FILE`] (`on`), making `FERRITE` if needed, or deletes it.
 pub fn set_stay(on: bool) -> Result<(), Error> {
-    with_storage((), |fs, ()| userdata::set_present(fs, DIR, STAY_FILE, on), |volumes, ()| {
+    with_storage((), async |fs, ()| userdata::set_present(fs, DIR, STAY_FILE, on).await, |volumes, ()| {
         let volume = volumes.open_volume(VolumeIdx(0))?;
         let root = volume.open_root_dir()?;
         if on {
@@ -261,7 +264,7 @@ pub fn set_stay(on: bool) -> Result<(), Error> {
 /// Reads `<dir>/<name>` whole into the start of `buf`; its length. [`Error::BadFile`] when it is
 /// longer than `buf`.
 pub fn read_file(dir: &str, name: &str, buf: &mut [u8]) -> Result<usize, Error> {
-    with_storage(buf, |fs, buf| userdata::read_file(fs, dir, name, buf), |volumes, buf| {
+    with_storage(buf, async |fs, buf| userdata::read_file(fs, dir, name, buf).await, |volumes, buf| {
         let volume = volumes.open_volume(VolumeIdx(0))?;
         let root = volume.open_root_dir()?;
         let dir = root.open_dir(dir)?;
@@ -285,7 +288,7 @@ pub fn read_file(dir: &str, name: &str, buf: &mut [u8]) -> Result<usize, Error> 
 
 /// Writes `parts`, one after the other, as `<dir>/<name>`, making `dir` if needed.
 fn write_file(dir: &str, name: &str, parts: &[&[u8]]) -> Result<(), Error> {
-    with_storage((), |fs, ()| userdata::write_file(fs, dir, name, parts), |volumes, ()| {
+    with_storage((), async |fs, ()| userdata::write_file(fs, dir, name, parts).await, |volumes, ()| {
         let volume = volumes.open_volume(VolumeIdx(0))?;
         let root = volume.open_root_dir()?;
         match root.make_dir_in_dir(dir) {

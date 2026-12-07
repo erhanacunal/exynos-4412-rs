@@ -7,4 +7,8 @@ license = "MIT"
 
 [dependencies]
 exynos_4412_rs = { path = "../exynos_4412_rs", default-features = false }
-ext4_rs = { git = "https://github.com/erhanacunal/ext4_rs", branch = "main" }
+ext4_rs = { git = "https://github.com/erhanacunal/ext4_rs", rev = "acb143eaa1bb4e9908496fe19a6d49cbc7606098" }
+
+[features]
+# Transfers awaited on the controller's interrupt (`PartitionBlocks::set_async`).
+embassy = ["exynos_4412_rs/embassy"]
